@@ -256,16 +256,16 @@ static void set_servo_compare(uint8_t index, uint16_t pulse_us)
     switch (index)
     {
     case 0U:
-        __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_3, pulse_us);
-        break;
-    case 1U:
         __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_2, pulse_us);
         break;
-    case 2U:
+    case 1U:
         __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, pulse_us);
         break;
-    default:
+    case 2U:
         __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_4, pulse_us);
+        break;
+    default:
+        __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_3, pulse_us);
         break;
     }
 }

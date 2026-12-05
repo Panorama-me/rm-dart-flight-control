@@ -150,14 +150,14 @@ extern "C" {
 #define DART_MODE_YAW                         2U
 #define DART_MODE_BOTH                        3U
 #define DART_MODE_DEBUG                       4U   /* 台架调试：不检起飞、不驱舵机，仅上报指令 */
-#define DART_MODE                            DART_MODE_BOTH
+#define DART_MODE                            DART_MODE_DEBUG
 
 #define DART_IMAGE_WIDTH_PX                  320.0f    /* OpenMV 输出 QVGA 宽度 */
 #define DART_IMAGE_HEIGHT_PX                 240.0f    /* OpenMV 输出 QVGA 高度 */
 /* 等效焦距（像素）：f_out = 1921 * 320 / W（W=640 -> 960, W=1280 -> 480）。
    两轴必须相等，避免 roll 旋转后各向异性。 */
-#define DART_CAMERA_FOCAL_X_PX                640.0f
-#define DART_CAMERA_FOCAL_Y_PX                640.0f
+#define DART_CAMERA_FOCAL_X_PX                600.0f
+#define DART_CAMERA_FOCAL_Y_PX                600.0f
 /* 相机安装固定视线偏置（度），默认 0 */
 #define DART_CAMERA_YAW_BIAS_DEG               0.0f
 #define DART_CAMERA_PITCH_BIAS_DEG             0.0f
@@ -181,7 +181,7 @@ extern "C" {
 
 /* 视觉滤波（方案 A 双轴）：yaw/pitch 均用机体陀螺积分角延迟对齐 + 惯性系线性 KF，
    彻底消除大俯冲角下欧拉 yaw 的 1/cos(pitch) 放大泄漏与 pitch 未对齐毛刺。 */
-#define DART_VISION_DELAY_MS                  20U                   /* 视觉链路延迟补偿（毫秒，MED_WIN=1 实测约 20） */
+#define DART_VISION_DELAY_MS                  10U                   /* 视觉链路延迟补偿（毫秒，MED_WIN=1 实测约 20） */
 #define DART_YAW_HIST_LEN                     64U                   /* yaw/pitch 陀螺积分历史缓冲（2 ms * 64 = 128 ms） */
 #define DART_VISION_INERT_Q                  3000.0f                /* 惯性系 KF 连续过程噪声 ((度/秒)^2/秒；11.21 20发扫参滞后 52->35ms) */
 #define DART_VISION_INERT_R_DEG2               0.10f                /* 惯性系 KF 量测方差（度平方，约 0.32 度；低机动抖动 2.8 度/秒） */
