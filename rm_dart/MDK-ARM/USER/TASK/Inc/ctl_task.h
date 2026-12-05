@@ -181,9 +181,9 @@ extern "C" {
 
 /* 视觉滤波（方案 A 双轴）：yaw/pitch 均用机体陀螺积分角延迟对齐 + 惯性系线性 KF，
    彻底消除大俯冲角下欧拉 yaw 的 1/cos(pitch) 放大泄漏与 pitch 未对齐毛刺。 */
-#define DART_VISION_DELAY_MS                   5U                   /* 视觉链路默认/中心基准延迟补偿（毫秒；无IDE 38fps四组上下实测标定） */
-#define DART_VISION_DELAY_CENTER_MS            4.5f                 /* 画面中心(sample_y=0, Y=130)净相对延迟（毫秒；四组拟合残差 0.8 ms） */
-#define DART_VISION_ROLLING_SHUTTER_MS        14.0f                 /* 整帧 240 行卷帘快门读出时间（毫秒；Y=50->9ms, Y=156->3ms, Y=190->1ms） */
+#define DART_VISION_DELAY_MS                   4U                   /* 视觉链路默认/中心基准延迟补偿（毫秒；无IDE 38fps八组实测标定） */
+#define DART_VISION_DELAY_CENTER_MS            4.0f                 /* 画面中心(sample_y=0, Y=130)净相对延迟（毫秒；八组取整残差 0.52 ms） */
+#define DART_VISION_ROLLING_SHUTTER_MS        14.0f                 /* 整帧 240 行卷帘快门读出时间（毫秒；Y=50->9ms, Y=156->2ms, Y=190->1ms） */
 #define DART_VISION_DELAY_MAX_MS              20U                   /* 卷帘动态延迟补偿上限保护（毫秒） */
 #define DART_YAW_HIST_LEN                     64U                   /* yaw/pitch 陀螺积分历史缓冲（2 ms * 64 = 128 ms） */
 #define DART_VISION_INERT_Q                  1200.0f                /* 惯性系 KF 连续过程噪声 ((度/秒)^2/秒；降静止 1px 抖动且不增动态滞后) */
