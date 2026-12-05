@@ -167,10 +167,10 @@ flags：bit0 视觉链路有效、bit1 目标有效、bit2 IMU 就绪、bit3 握
 | 视线角速率 / 指令限幅 | ±15 °/s、**±15°**（死区 1.0 °/s、低通 **15 ms**） | `DART_LOS_RATE_LIMIT_DEG_S`、`DART_LEAD_COMMAND_LIMIT_DEG` |
 | 自稳 PID | yaw 20/**5.0**/2.5，pitch **10**/0/2.5，roll **15**/**5.0**/**1.8**（yaw/roll 启变速积分 10/5） | `DART_*_STAB_*`、`DART_ROLL_*`、`DART_PID_CHANGING_*` |
 | 视觉 PID | yaw **14**/**25**/**3.0**（变速积分 10/10），pitch 26/0/3.0 | `DART_*_VISION_*`、`DART_YAW_VISION_CHANGING_*` |
-| yaw 制导 | **当前模式 1：速率型 PN + 纯视线角对齐 + 配平前馈**（`K_RATE = 12`、`N = 3.0`、`SIGN = +1`、`K_LOS = 2.5`、`RATE_MAX = 150`、`OUT_MAX = 350`、继承上升 `yaw_pid.Iout` 限 `±80 µs`、`LPF = 0`；配方案 A 双轴**机体陀螺积分+3D gx 离轴滚转补偿**惯性 KF，`DELAY = 20 ms`、`Q = 3000`、`R = 0.10`、第 2 帧两点速度初值、双轴独立 ±6° 门限；ω 与纯视线角均先按 roll 旋到机体轴）。0 角度 PID / 2 **PID+攻角增益**（`0.8→2.0`，半饱和 `3.5°`） | `DART_YAW_PN_MODE`、`DART_PN_*`、`DART_VISION_DELAY_MS`、`DART_VISION_INERT_*` |
+| yaw 制导 | **当前模式 1：速率型 PN + 纯视线角对齐 + 配平前馈**（`K_RATE = 12`、`N = 3.0`、`SIGN = +1`、`K_LOS = 2.5`、`RATE_MAX = 150`、`OUT_MAX = 350`、继承上升 `yaw_pid.Iout` 限 `±80 µs`、`LPF = 0`；配方案 A 双轴**机体陀螺积分+3D gx 离轴滚转补偿**惯性 KF，**卷帘快门行位置动态延迟 `4.5 − 14·y/240 ms`**（顶 9 / 中 5 / 底 1 ms）、`Q = 1200`、`R = 0.10`、第 2 帧两点速度初值、双轴独立 ±6° 门限 + 300 ms 单轴超时独立复位；ω 与纯视线角均先按 roll 旋到机体轴）。0 角度 PID / 2 **PID+攻角增益**（`0.8→2.0`，半饱和 `3.5°`） | `DART_YAW_PN_MODE`、`DART_PN_*`、`DART_VISION_DELAY_*`、`DART_VISION_INERT_*` |
 | pitch 制导（下降段） | **当前模式 1：Yaw 同款 PN + 纯视线角对齐**（`N = 1.2`、`K_LOS = 6.0`、`K_RATE = 3.0`、`RATE_MAX = 120`，输出沿用 `−150/+250 µs` 不对称限幅，抑重力俯冲防顶边脱锁）；0 = 原速率环 `vision_pitch_output` | `DART_PITCH_GUIDANCE_MODE`、`DART_PITCH_PN_*` |
 | 舵机 | PWM 200 Hz，中位 1550 µs，行程 550–2550 µs，步进 30 µs/控制周期 | `DART_SERVO_*` |
-| 图像 | QVGA 320×240；读出窗口 **1280×960**；焦距 **640/640**（2026-11-21 实测修正） | `DART_IMAGE_*`、`DART_CAMERA_FOCAL_*_PX` |
+| 图像 | QVGA 320×240；读出窗口 **1280×960**；焦距 **600/600**（2026-12-05 静态双点+外场光流交叉标定） | `DART_IMAGE_*`、`DART_CAMERA_FOCAL_*_PX` |
 | 视觉链路 / 目标保持 | 250 ms / 120 ms，500 ms 复位 EKF | `DART_VISION_LINK_TIMEOUT_MS` 等 |
 | 上电 yaw 零偏标定 | 静止 2 s，测漂移速率并补偿 | `DART_YAW_CALIB_*` |
 | 下降段滑翔速率环 | 基准 **−28°**；期望速率 = **2.5/s** × 角偏差（限 **±45 °/s**）；舵面 = 2.5 × 速率误差（2026-11-21 放缓预俯冲） | `DART_GLIDE_*`、`DART_VISION_PITCH_*` |
@@ -184,9 +184,9 @@ flags：bit0 视觉链路有效、bit1 目标有效、bit2 IMU 就绪、bit3 握
 
 | 项目 | 状态 | 日期 |
 |---|---|---|
-| Keil 全量编译 | 0 Error / 0 Warning；Code=41724、RO=2768、RW=572、ZI=14316 | 2026-11-21 01:05 |
-| RAM 占用 | **14888 / 20480 B，余量 5592 B（27%）**；FreeRTOS 堆 6144 B、传统堆 0 | 2026-11-21 |
-| 主机测试 | 21 + 5 项全部通过 | 2026-11-21 |
+| Keil 全量编译 | BOTH: 0 Error / 0 Warning（Code=41776）；当前 DEBUG: 0 Error / 1 Warning（Code=39888, RO=2768, RW=604, ZI=14444） | 2026-12-05 |
+| RAM 占用 | **15048 / 20480 B，余量 5432 B（26.5%）**；FreeRTOS 堆 6144 B、传统堆 0 | 2026-12-05 |
+| 主机测试 | 21 + 5 项全部通过 | 2026-12-05 |
 | 实机验证 | 部分完成：11.11 八发已校核 yaw/roll 自稳与 pitch 补偿；舵机方向、焦距、视觉 PID 仍未确认 | 2026-11-11 |
 
 ### 6.1 11.11 实测记录（八发，`内录/11.11/telem_00009~16`）

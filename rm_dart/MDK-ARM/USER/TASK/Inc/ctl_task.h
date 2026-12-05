@@ -154,7 +154,7 @@ extern "C" {
 
 #define DART_IMAGE_WIDTH_PX                  320.0f    /* OpenMV 输出 QVGA 宽度 */
 #define DART_IMAGE_HEIGHT_PX                 240.0f    /* OpenMV 输出 QVGA 高度 */
-/* 等效焦距（像素）：f_out = 1921 * 320 / W（W=640 -> 960, W=1280 -> 480）。
+/* 等效焦距（像素）：静态双点直测与 11.21 外场远景光流交叉验证定为 600 px。
    两轴必须相等，避免 roll 旋转后各向异性。 */
 #define DART_CAMERA_FOCAL_X_PX                600.0f
 #define DART_CAMERA_FOCAL_Y_PX                600.0f
@@ -181,11 +181,15 @@ extern "C" {
 
 /* 视觉滤波（方案 A 双轴）：yaw/pitch 均用机体陀螺积分角延迟对齐 + 惯性系线性 KF，
    彻底消除大俯冲角下欧拉 yaw 的 1/cos(pitch) 放大泄漏与 pitch 未对齐毛刺。 */
-#define DART_VISION_DELAY_MS                  10U                   /* 视觉链路延迟补偿（毫秒，MED_WIN=1 实测约 20） */
+#define DART_VISION_DELAY_MS                   5U                   /* 视觉链路默认/中心基准延迟补偿（毫秒；无IDE 38fps四组上下实测标定） */
+#define DART_VISION_DELAY_CENTER_MS            4.5f                 /* 画面中心(sample_y=0, Y=130)净相对延迟（毫秒；四组拟合残差 0.8 ms） */
+#define DART_VISION_ROLLING_SHUTTER_MS        14.0f                 /* 整帧 240 行卷帘快门读出时间（毫秒；Y=50->9ms, Y=156->3ms, Y=190->1ms） */
+#define DART_VISION_DELAY_MAX_MS              20U                   /* 卷帘动态延迟补偿上限保护（毫秒） */
 #define DART_YAW_HIST_LEN                     64U                   /* yaw/pitch 陀螺积分历史缓冲（2 ms * 64 = 128 ms） */
-#define DART_VISION_INERT_Q                  3000.0f                /* 惯性系 KF 连续过程噪声 ((度/秒)^2/秒；11.21 20发扫参滞后 52->35ms) */
-#define DART_VISION_INERT_R_DEG2               0.10f                /* 惯性系 KF 量测方差（度平方，约 0.32 度；低机动抖动 2.8 度/秒） */
+#define DART_VISION_INERT_Q                  1200.0f                /* 惯性系 KF 连续过程噪声 ((度/秒)^2/秒；降静止 1px 抖动且不增动态滞后) */
+#define DART_VISION_INERT_R_DEG2               0.10f                /* 惯性系 KF 量测方差（度平方，约 0.32 度） */
 #define DART_VISION_INERT_GATE_DEG             6.0f                 /* 惯性系单轴独立创新门限（度） */
+#define DART_VISION_INERT_GATE_RESET_MS      300U                   /* 单轴连续被门限拒收超此时长后独立复位该轴 KF，防永久锁死（毫秒） */
 #define DART_VISION_INERT_INIT_P11            400.0f                /* 第 2 帧两点速度初值方差 ((度/秒)^2，约 20 度/秒) */
 #define DART_VISION_INERT_INIT_MIN_DT_S        0.010f               /* 两点速度初值最小帧间隔（秒） */
 #define DART_VISION_INERT_INIT_MAX_DT_S        0.150f               /* 两点速度初值最大帧间隔（秒） */

@@ -40,6 +40,11 @@ static uint8_t gyro_hist_imu_armed;
 /* 首帧初始化时间戳：用于第 2 帧两点差分直接赋予速度初值，消除起步归零滞后。 */
 static uint32_t vision_x_init_ms;
 static uint32_t vision_y_init_ms;
+/* 单轴最近一次通过门限更新时间戳：防止另一轴续命 last_target_ms 导致被拒收轴永久锁死。 */
+static uint32_t vision_x_last_update_ms;
+static uint32_t vision_y_last_update_ms;
+/* 当前帧生效的卷帘快门动态延迟（毫秒），供陀螺回溯与前推输出共用。 */
+static uint32_t vision_eff_delay_ms;
 #endif
 
 /* 握手 ACK 接收缓冲（OpenMV -> F103） */
@@ -352,6 +357,9 @@ static void gyro_hist_reset(void)
     gyro_hist_count = 0U;
     vision_x_init_ms = 0U;
     vision_y_init_ms = 0U;
+    vision_x_last_update_ms = 0U;
+    vision_y_last_update_ms = 0U;
+    vision_eff_delay_ms = DART_VISION_DELAY_MS;
 }
 
 /* 每控制周期压入一条 (int_gz, int_gy_down, now_ms)，供视觉帧按延迟回溯对齐。 */
@@ -632,33 +640,65 @@ static void update_vision_filter(float dt, uint32_t now_ms,
 #if DART_VISION_FILTER_MODE == DART_VISION_FILTER_EKF
         if (measurement_valid)
         {
-            float cam_yaw_deg = DART_CAMERA_YAW_SIGN *
-                                atanf(((float)sample_x - center_x) / focal_x) *
-                                DART_RAD_TO_DEG + DART_CAMERA_YAW_BIAS_DEG;
-            float cam_pitch_deg = DART_CAMERA_PITCH_SIGN *
-                                  atanf(((float)sample_y - center_y) / focal_y) *
-                                  DART_RAD_TO_DEG + DART_CAMERA_PITCH_BIAS_DEG;
-            float yaw_delayed = ins_valid
-                                ? gyro_hist_get_delayed(gyro_yaw_hist_deg100,
-                                                        sample_tick,
-                                                        DART_VISION_DELAY_MS,
-                                                        gyro_yaw_deg)
-                                : 0.0f;
-            float pitch_delayed = ins_valid
-                                  ? gyro_hist_get_delayed(gyro_pitch_hist_deg100,
-                                                          sample_tick,
-                                                          DART_VISION_DELAY_MS,
-                                                          gyro_pitch_down_deg)
-                                  : 0.0f;
+            float cam_yaw_deg;
+            float cam_pitch_deg;
+            float eff_delay_f;
+            uint32_t eff_delay_ms;
+            float yaw_delayed;
+            float pitch_delayed;
+
+            cam_yaw_deg = DART_CAMERA_YAW_SIGN *
+                          atanf(((float)sample_x - center_x) / focal_x) *
+                          DART_RAD_TO_DEG + DART_CAMERA_YAW_BIAS_DEG;
+            cam_pitch_deg = DART_CAMERA_PITCH_SIGN *
+                            atanf(((float)sample_y - center_y) / focal_y) *
+                            DART_RAD_TO_DEG + DART_CAMERA_PITCH_BIAS_DEG;
+            /* 卷帘快门行位置补偿：底边(sample_y > 0)曝光更晚，所需延迟更小。 */
+            eff_delay_f = DART_VISION_DELAY_CENTER_MS -
+                          ((float)sample_y / DART_IMAGE_HEIGHT_PX) *
+                          DART_VISION_ROLLING_SHUTTER_MS;
+            eff_delay_ms = (eff_delay_f <= 0.0f)
+                           ? 0U
+                           : (uint32_t)(eff_delay_f + 0.5f);
+            if (eff_delay_ms > DART_VISION_DELAY_MAX_MS)
+                eff_delay_ms = DART_VISION_DELAY_MAX_MS;
+            yaw_delayed = ins_valid
+                          ? gyro_hist_get_delayed(gyro_yaw_hist_deg100,
+                                                  sample_tick,
+                                                  eff_delay_ms,
+                                                  gyro_yaw_deg)
+                          : 0.0f;
+            pitch_delayed = ins_valid
+                            ? gyro_hist_get_delayed(gyro_pitch_hist_deg100,
+                                                    sample_tick,
+                                                    eff_delay_ms,
+                                                    gyro_pitch_down_deg)
+                            : 0.0f;
 
             meas_yaw_deg = wrap_180(yaw_delayed + cam_yaw_deg);
             meas_pitch_deg = wrap_180(pitch_delayed + cam_pitch_deg);
-            /* 双轴独立门限：防止俯仰边缘裁切跳变连带拒收偏航有效观测。 */
+            /* 双轴独立门限 + 单轴超时独立复位：防止边缘跳变连带拒收，同时杜绝另一轴续命导致永久锁死。 */
             yaw_in_gate = vision_inert_in_gate(&DartControl.vision_x_ekf,
                                                meas_yaw_deg);
+            if (!yaw_in_gate &&
+                DartControl.vision_x_ekf.initialized &&
+                ((sample_tick - vision_x_last_update_ms) > DART_VISION_INERT_GATE_RESET_MS))
+            {
+                vision_ekf_reset(&DartControl.vision_x_ekf);
+                yaw_in_gate = 1U;
+            }
             pitch_in_gate = vision_inert_in_gate(&DartControl.vision_y_ekf,
                                                  meas_pitch_deg);
+            if (!pitch_in_gate &&
+                DartControl.vision_y_ekf.initialized &&
+                ((sample_tick - vision_y_last_update_ms) > DART_VISION_INERT_GATE_RESET_MS))
+            {
+                vision_ekf_reset(&DartControl.vision_y_ekf);
+                pitch_in_gate = 1U;
+            }
             measurement_valid = (yaw_in_gate || pitch_in_gate) ? 1U : 0U;
+            if (measurement_valid)
+                vision_eff_delay_ms = eff_delay_ms;
         }
 #endif
 
@@ -666,13 +706,19 @@ static void update_vision_filter(float dt, uint32_t now_ms,
         {
 #if DART_VISION_FILTER_MODE == DART_VISION_FILTER_EKF
             if (yaw_in_gate)
+            {
                 vision_inert_update(&DartControl.vision_x_ekf,
                                     meas_yaw_deg, sample_tick,
                                     &vision_x_init_ms);
+                vision_x_last_update_ms = sample_tick;
+            }
             if (pitch_in_gate)
+            {
                 vision_inert_update(&DartControl.vision_y_ekf,
                                     meas_pitch_deg, sample_tick,
                                     &vision_y_init_ms);
+                vision_y_last_update_ms = sample_tick;
+            }
 #else
             frame_dt_ms = sample_tick -
                           DartControl.telemetry.vision.last_target_ms;
@@ -744,7 +790,7 @@ static void update_vision_filter(float dt, uint32_t now_ms,
 #if DART_VISION_FILTER_MODE == DART_VISION_FILTER_EKF
         /* 方案 A 双轴：惯性视线角前推至当前时刻并减去实时陀螺积分角，得零转动滞后相对视线角 */
         {
-            float delay_s = (float)DART_VISION_DELAY_MS * 0.001f;
+            float delay_s = (float)vision_eff_delay_ms * 0.001f;
             float lam_yaw_now = wrap_180(
                 DartControl.vision_x_ekf.angle +
                 DartControl.vision_x_ekf.rate * delay_s);
@@ -776,6 +822,9 @@ static void update_vision_filter(float dt, uint32_t now_ms,
         {
             vision_ekf_reset(&DartControl.vision_x_ekf);
             vision_ekf_reset(&DartControl.vision_y_ekf);
+#if DART_VISION_FILTER_MODE == DART_VISION_FILTER_EKF
+            vision_eff_delay_ms = DART_VISION_DELAY_MS;
+#endif
             DartControl.telemetry.vision.valid = 0U;
         }
     }
