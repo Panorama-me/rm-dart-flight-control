@@ -176,7 +176,7 @@ flags：bit0 视觉链路有效、bit1 目标有效、bit2 IMU 就绪、bit3 握
 | 下降段滑翔速率环 | 基准 **−28°**；期望速率 = **2.5/s** × 角偏差（限 **±45 °/s**）；舵面 = 2.5 × 速率误差（2026-11-21 放缓预俯冲） | `DART_GLIDE_*`、`DART_VISION_PITCH_*` |
 | 脱锁保持 | **当前 0**：视觉跟踪后末端脱锁自动**锁存脱锁瞬间航向**并继承配平积分（不再回拉发射航向导致临撞反舵）；从未见过目标时仍保持发射航向。置 1 则改按历史最居中航向闭环 | `DART_YAW_ABS_LOCK_ENABLE` |
 | 落地状态 | 合成角速率 >500 °/s 单帧，>400 连两帧 → LANDED，停四路 PWM、舵机自由 | `DART_LANDING_*` |
-| 录像 | MJPEG 直编码（`.mjpeg` 可直接播），4.4 ms/帧 5.6 KB；起飞开始，落地标志 +200 ms 停，非 debug 兜底 3 s | `RECORD_USE_MJPEG`、`RECORD_JPEG_QUALITY` |
+| 录像 | `RECORD_MODE` 切换：**`"stream"`（默认）**裸 MJPEG 流 + 每 250 ms `flush()`（掉电不坏）；**`"avi"`** `mjpeg.Mjpeg` AVI 容器；**`"bin"`** 原生流；起飞开始，落地标志 +100 ms 停（落地立刻 flush），非 debug 兜底 3 s | `RECORD_MODE`、`RECORD_INTERVAL_MS`、`RECORD_STREAM_FLUSH_MS`、`TELEM_LOG_SYNC_MS` |
 
 完整参数表（含含义、单位与代码位置）见 [docs/技术手册.md](docs/技术手册.md#7-参数总表)。
 
@@ -186,7 +186,7 @@ flags：bit0 视觉链路有效、bit1 目标有效、bit2 IMU 就绪、bit3 握
 |---|---|---|
 | Keil 全量编译 | BOTH: 0 Error / 0 Warning（Code=41776）；当前 DEBUG: 0 Error / 1 Warning（Code=39888, RO=2768, RW=604, ZI=14444） | 2026-12-05 |
 | RAM 占用 | **15048 / 20480 B，余量 5432 B（26.5%）**；FreeRTOS 堆 6144 B、传统堆 0 | 2026-12-05 |
-| 主机测试 | 21 + 5 项全部通过 | 2026-12-05 |
+| 主机测试 | 27 + 5 项全部通过 | 2026-12-10 |
 | 实机验证 | 部分完成：11.11 八发已校核 yaw/roll 自稳与 pitch 补偿；舵机方向、焦距、视觉 PID 仍未确认 | 2026-11-11 |
 
 ### 6.1 11.11 实测记录（八发，`内录/11.11/telem_00009~16`）

@@ -74,14 +74,48 @@ class FakeMjpeg:
         self.frames = 0
         self.qualities = []
         self.closed = False
+        self.written_imgs = []
         self.instances.append(self)
 
     def write(self, img, quality=60):
         self.frames += 1
         self.qualities.append(quality)
+        self.written_imgs.append(img)
 
     def close(self):
         self.closed = True
+
+
+class FakeMjpegWithSize(FakeMjpeg):
+    def __init__(self, path, width=None, height=None):
+        super().__init__(path)
+        self.width = width
+        self.height = height
+
+
+class FakeStreamImg:
+    def __init__(self, payload=b"\xff\xd8\xff\xe0TEST\xff\xd9",
+                 pool_returns_new=False):
+        self.payload = bytearray(payload)
+        self.pool_returns_new = pool_returns_new
+        self.pooled = []
+        self.compressed_qualities = []
+        self.is_pooled_copy = False
+
+    def mean_pool(self, x_div, y_div):
+        self.pooled.append((x_div, y_div))
+        if self.pool_returns_new:
+            child = FakeStreamImg(self.payload, pool_returns_new=False)
+            child.is_pooled_copy = True
+            return child
+        return None
+
+    def compress(self, quality=60):
+        self.compressed_qualities.append(quality)
+        return self
+
+    def bytearray(self):
+        return self.payload
 
 
 class FailingMjpeg(FakeMjpeg):
@@ -277,6 +311,7 @@ class MainLogicTest(unittest.TestCase):
     def test_recording_starts_after_missed_launch_and_closes_after_launch_cap(self):
         ns, fake_time, uart = load_logic()
         ns["record_dir"] = "/sdcard"
+        ns["RECORD_MODE"] = ns["RECORD_MODE_BIN"]
         uart.rx.extend(frame(ns, 0, 0, 0, ns["STATE_DESCENT"]))
         ns["poll_telemetry"]()
         ns["update_recording"](object())
@@ -288,9 +323,10 @@ class MainLogicTest(unittest.TestCase):
         self.assertTrue(ns["record_done"])
 
     def test_mjpeg_backend_writes_playable_stream(self):
-        """固件带 mjpeg 时应走 .mjpeg 直编码，而不是 .bin 原始流。"""
+        """AVI 模式下固件带 mjpeg 时应走 mjpeg.Mjpeg 直编码，而不是 .bin 原始流。"""
         ns, fake_time, _ = load_logic()
         ns["record_dir"] = "/sdcard"
+        ns["RECORD_MODE"] = ns["RECORD_MODE_AVI"]
         ns["mjpeg"] = types.SimpleNamespace(Mjpeg=FakeMjpeg)
         ns["flight_seen"] = True
         ns["update_recording"](object())
@@ -318,6 +354,7 @@ class MainLogicTest(unittest.TestCase):
 
         ns, fake_time, _ = load_logic()
         ns["record_dir"] = "/sdcard"
+        ns["RECORD_MODE"] = ns["RECORD_MODE_AVI"]
         ns["mjpeg"] = types.SimpleNamespace(Mjpeg=FakeMjpeg)
         ns["flight_seen"] = True
         img = FakeImg()
@@ -339,6 +376,7 @@ class MainLogicTest(unittest.TestCase):
 
         ns, fake_time, _ = load_logic()
         ns["record_dir"] = "/sdcard"
+        ns["RECORD_MODE"] = ns["RECORD_MODE_BIN"]
         ns["flight_seen"] = True
         img = FakeImg()
         ns["update_recording"](img)
@@ -351,6 +389,7 @@ class MainLogicTest(unittest.TestCase):
         """台架调试没有发射，也要能录像。"""
         ns, fake_time, uart = load_logic()
         ns["record_dir"] = "/sdcard"
+        ns["RECORD_MODE"] = ns["RECORD_MODE_BIN"]
         fake_time.now = 25
         uart.rx.extend(frame(ns, 0, 0, 0, ns["STATE_DEBUG"]))
         ns["poll_telemetry"]()
@@ -369,6 +408,7 @@ class MainLogicTest(unittest.TestCase):
         """debug 只等落地标志，不套用发射后 3 s 兜底，但仍有绝对上限。"""
         ns, fake_time, _ = load_logic()
         ns["record_dir"] = "/sdcard"
+        ns["RECORD_MODE"] = ns["RECORD_MODE_BIN"]
         ns["telem_state"] = ns["STATE_DEBUG"]
         ns["flight_seen"] = True
         ns["update_recording"](object())
@@ -388,6 +428,7 @@ class MainLogicTest(unittest.TestCase):
         """MJPEG 连第一帧都写不进去时，自动降级到 ImageIO，至少能拿到画面。"""
         ns, fake_time, _ = load_logic()
         ns["record_dir"] = "/sdcard"
+        ns["RECORD_MODE"] = ns["RECORD_MODE_AVI"]
         ns["mjpeg"] = types.SimpleNamespace(Mjpeg=FailingMjpeg)
         ns["flight_seen"] = True
 
@@ -404,13 +445,14 @@ class MainLogicTest(unittest.TestCase):
         self.assertEqual(FakeImageIO.instances[0].frames, 1)
 
     def test_second_flight_clears_previous_landed_flag(self):
-        """落地后再次起飞必须清掉上一轮的 landed_seen_ms。
+        """落地后再次起飞必须清掉上一轮的 landed_seen_ms、record_done 与 telem_log_done。
 
         否则 record_should_stop 会拿上一轮的落地时间戳立即返回 True，
-        录像只写出文件头（约 1 KB）就结束。
+        录像只写出文件头就结束，且 CSV 永不重启导致缺号错位。
         """
         ns, fake_time, uart = load_logic()
         ns["record_dir"] = "/sdcard"
+        ns["RECORD_MODE"] = ns["RECORD_MODE_BIN"]
 
         # 第一轮：起飞 -> 落地 -> 停止
         fake_time.now = 100
@@ -423,27 +465,35 @@ class MainLogicTest(unittest.TestCase):
         uart.rx.extend(frame(ns, 0, 0, 0, ns["STATE_LANDED"]))
         ns["poll_telemetry"]()
         fake_time.now = 2000 + ns["LANDED_RECORD_TAIL_MS"] + 1
+        ns["poll_telemetry"]()
         ns["update_recording"](object())
         self.assertFalse(ns["recording"])
         self.assertTrue(ns["record_done"])
+        self.assertTrue(ns["telem_log_done"])
         self.assertIsNotNone(ns["landed_seen_ms"])
 
-        # 第二轮：重新起飞，落地标志与 record_done 都要复位
+        # 第二轮：重新起飞，落地标志、record_done 与 telem_log_done 都要复位
         fake_time.now = 5000
         uart.rx.extend(frame(ns, 0, 0, 0, ns["STATE_ASCENT"]))
         ns["poll_telemetry"]()
         self.assertIsNone(ns["landed_seen_ms"])
         self.assertIsNone(ns["descent_seen_ms"])
         self.assertFalse(ns["record_done"])
+        self.assertFalse(ns["telem_log_done"])
 
         ns["update_recording"](object())
         self.assertTrue(ns["recording"])
         self.assertEqual(len(FakeImageIO.instances), 2)
+        csv_logs = [f for f in FakeTextFile.instances if f.path.endswith(".csv")]
+        self.assertEqual(len(csv_logs), 2)
+        self.assertEqual(csv_logs[0].path, "/sdcard/telem_00001.csv")
+        self.assertEqual(csv_logs[1].path, "/sdcard/telem_00002.csv")
 
     def test_recording_stops_after_landed_flag(self):
         """落地标志优先于 3 s 兜底：落地早于 3 s 时必须提前停。"""
         ns, fake_time, uart = load_logic()
         ns["record_dir"] = "/sdcard"
+        ns["RECORD_MODE"] = ns["RECORD_MODE_BIN"]
         fake_time.now = 25
         uart.rx.extend(frame(ns, 0, 0, 0, ns["STATE_ASCENT"]))
         ns["poll_telemetry"]()
@@ -470,11 +520,12 @@ class MainLogicTest(unittest.TestCase):
         """
         ns, fake_time, uart = load_logic()
         ns["record_dir"] = "/sdcard"
+        ns["RECORD_MODE"] = ns["RECORD_MODE_BIN"]
         fake_time.now = 25
         uart.rx.extend(frame(ns, 0, 0, 0, ns["STATE_ASCENT"]))
         ns["poll_telemetry"]()
         ns["update_recording"](object())
-        # 测试走 ImageIO(.bin)，写间隔是 RECORD_INTERVAL_BIN_MS，不是 33 ms
+        # 测试走 ImageIO(.bin)，写间隔是 RECORD_INTERVAL_BIN_MS，不是 50 ms
         fake_time.now = 25 + ns["RECORD_INTERVAL_BIN_MS"] + 1
         ns["update_recording"](object())
         self.assertEqual(FakeImageIO.instances[0].frames, 2)
@@ -492,6 +543,7 @@ class MainLogicTest(unittest.TestCase):
         text = "".join("".join(f.data) for f in logs)
         self.assertIn(",start,", text)
         self.assertIn(",stop,", text)
+        self.assertLess(text.index(",start,"), text.index(",stop,"))
         self.assertIn("frames=2", text)
         self.assertIn("reason=should_stop", text)
 
@@ -516,6 +568,7 @@ class MainLogicTest(unittest.TestCase):
     def test_native_stream_syncs_without_jpeg_arguments(self):
         ns, fake_time, _ = load_logic()
         ns["record_dir"] = "/sdcard"
+        ns["RECORD_MODE"] = ns["RECORD_MODE_BIN"]
         ns["flight_seen"] = True
         ns["update_recording"](object())
         fake_time.now = 1100
@@ -526,6 +579,7 @@ class MainLogicTest(unittest.TestCase):
     def test_write_failure_closes_stream(self):
         ns, _, _ = load_logic()
         ns["record_dir"] = "/sdcard"
+        ns["RECORD_MODE"] = ns["RECORD_MODE_BIN"]
         ns["start_recording"]()
         stream = FakeImageIO.instances[0]
 
@@ -542,6 +596,7 @@ class MainLogicTest(unittest.TestCase):
         """sync 只是掉电保险，失败不能让整段录像结束（曾导致录像提前一半）。"""
         ns, fake_time, _ = load_logic()
         ns["record_dir"] = "/sdcard"
+        ns["RECORD_MODE"] = ns["RECORD_MODE_BIN"]
         ns["start_recording"]()
         stream = FakeImageIO.instances[0]
 
@@ -563,7 +618,7 @@ class MainLogicTest(unittest.TestCase):
         self.assertTrue(ns["recording"])
 
     def test_flush_failure_does_not_stop_telemetry_log(self):
-        """flush 失败同理，不能把 CSV 断在 2 秒处。"""
+        """flush 失败同理，不能把 CSV 断在半空。"""
         ns, fake_time, uart = load_logic()
         ns["record_dir"] = "/sdcard"
         fake_time.now = 25
@@ -575,7 +630,7 @@ class MainLogicTest(unittest.TestCase):
             raise OSError("flush failed")
 
         log.flush = fail_flush
-        fake_time.now = 1025         # 跨过 TELEM_LOG_SYNC_MS = 1000
+        fake_time.now = 25 + ns["TELEM_LOG_SYNC_MS"] + 1
         uart.rx.extend(frame(ns, 1.5, -2.5, 3.5, ns["STATE_ASCENT"]))
         ns["poll_telemetry"]()
 
@@ -583,10 +638,164 @@ class MainLogicTest(unittest.TestCase):
         self.assertFalse(ns["telem_log_done"])
         self.assertEqual(ns["telem_log_sync_err"], 1)
 
-        fake_time.now = 1050
+        fake_time.now += 25
         uart.rx.extend(frame(ns, 2.0, -3.0, 4.0, ns["STATE_ASCENT"]))
         ns["poll_telemetry"]()
         self.assertEqual(len("".join(log.data).splitlines()), 4)
+
+    def test_stream_mode_writes_raw_jpeg_and_flushes_periodically(self):
+        """默认 stream 模式应写裸 JPEG 字节流并按 RECORD_STREAM_FLUSH_MS 定期 flush。"""
+        ns, fake_time, _ = load_logic()
+        self.assertEqual(ns["RECORD_MODE"], ns["RECORD_MODE_STREAM"])
+        ns["record_dir"] = "/sdcard"
+        ns["flight_seen"] = True
+
+        img1 = FakeStreamImg(b"\xff\xd8\xff\xe0F1\xff\xd9")
+        fake_time.now = 100
+        ns["update_recording"](img1)
+
+        rec_files = [f for f in FakeTextFile.instances if f.path.endswith(".mjpeg")]
+        self.assertEqual(len(rec_files), 1)
+        f = rec_files[0]
+        self.assertEqual(f.mode, "wb")
+        self.assertEqual(f.data, [bytearray(b"\xff\xd8\xff\xe0F1\xff\xd9")])
+        self.assertEqual(img1.pooled, [(ns["RECORD_POOL_DIV"], ns["RECORD_POOL_DIV"])])
+        self.assertEqual(img1.compressed_qualities, [ns["RECORD_JPEG_QUALITY"]])
+        self.assertEqual(f.flushes, 0)
+
+        # 未跨过 RECORD_INTERVAL_MS 的空闲帧会顺手把延迟的 start 日志落盘
+        fake_time.now = 122
+        ns["update_recording"](FakeStreamImg())
+        err_logs = [x for x in FakeTextFile.instances if x.path.endswith("record_err.txt")]
+        self.assertEqual(len(err_logs), 1)
+        self.assertIn("fmt=stream", "".join(err_logs[0].data))
+
+        # 跨过 RECORD_STREAM_FLUSH_MS 后写入第二帧并触发 flush
+        fake_time.now = 100 + ns["RECORD_STREAM_FLUSH_MS"] + 10
+        img2 = FakeStreamImg(b"\xff\xd8\xff\xe0F2\xff\xd9")
+        ns["update_recording"](img2)
+        self.assertEqual(len(f.data), 2)
+        self.assertEqual(f.flushes, 1)
+
+    def test_avi_mode_passes_pooled_dimensions_and_uses_return_value(self):
+        """AVI 模式池化时应传入缩减后宽高，且 mean_pool 返回新图像时必须接住返回值。"""
+        ns, fake_time, _ = load_logic()
+        ns["record_dir"] = "/sdcard"
+        ns["RECORD_MODE"] = ns["RECORD_MODE_AVI"]
+        ns["mjpeg"] = types.SimpleNamespace(Mjpeg=FakeMjpegWithSize)
+        ns["flight_seen"] = True
+
+        img = FakeStreamImg(pool_returns_new=True)
+        ns["update_recording"](img)
+
+        stream = FakeMjpegWithSize.instances[0]
+        self.assertEqual(stream.width, 320 // ns["RECORD_POOL_DIV"])
+        self.assertEqual(stream.height, 240 // ns["RECORD_POOL_DIV"])
+        self.assertEqual(stream.frames, 1)
+        self.assertTrue(stream.written_imgs[0].is_pooled_copy)
+
+    def test_mean_pool_error_is_logged_once_not_silently_swallowed(self):
+        """mean_pool 抛异常不能静默吞掉，必须写一次 pool 日志并继续写原图。"""
+        class BadPoolImg(FakeStreamImg):
+            def mean_pool(self, x_div, y_div):
+                raise RuntimeError("pool unsupported")
+
+        ns, fake_time, _ = load_logic()
+        ns["record_dir"] = "/sdcard"
+        ns["flight_seen"] = True
+
+        fake_time.now = 100
+        ns["update_recording"](BadPoolImg())
+        fake_time.now = 200
+        ns["update_recording"](BadPoolImg())
+
+        err_logs = [f for f in FakeTextFile.instances if f.path.endswith("record_err.txt")]
+        text = "".join("".join(f.data) for f in err_logs)
+        self.assertEqual(text.count(",pool,"), 1)
+        self.assertEqual(ns["record_frames"], 2)
+
+    def test_write_interval_uses_pre_write_timestamp(self):
+        """写间隔必须按写前 now 计算，防止 10 ms 写卡耗时把 2 帧一录拖成 3 帧一录。"""
+        ns, fake_time, _ = load_logic()
+        ns["record_dir"] = "/sdcard"
+        ns["flight_seen"] = True
+
+        class SlowWriteImg(FakeStreamImg):
+            def compress(self, quality=60):
+                fake_time.now += 10    # 模拟编码+写卡耗时 10 ms
+                return self
+
+        fake_time.now = 100
+        ns["update_recording"](SlowWriteImg())     # 写帧 1（写后 ticks=110，但 last_write=100）
+        self.assertEqual(ns["record_frames"], 1)
+
+        fake_time.now = 100 + ns["RECORD_INTERVAL_MS"]   # 恰好跨过 50 ms（距写后仅 40 ms）
+        ns["update_recording"](SlowWriteImg())
+        self.assertEqual(ns["record_frames"], 2)
+
+    def test_landed_triggers_immediate_csv_and_stream_flush(self):
+        """收到落地标志必须立刻 flush CSV 和裸 MJPEG 流，不等周期定时器或 tail。"""
+        ns, fake_time, uart = load_logic()
+        ns["record_dir"] = "/sdcard"
+
+        fake_time.now = 100
+        uart.rx.extend(frame(ns, 0, 0, 0, ns["STATE_ASCENT"]))
+        ns["poll_telemetry"]()
+        ns["update_recording"](FakeStreamImg())
+        csv_log = [f for f in FakeTextFile.instances if f.path.endswith(".csv")][0]
+        vid_log = [f for f in FakeTextFile.instances if f.path.endswith(".mjpeg")][0]
+        self.assertEqual(csv_log.flushes, 0)
+        self.assertEqual(vid_log.flushes, 0)
+
+        # 仅过去 60 ms（远小于 TELEM_LOG_SYNC_MS=200 和 RECORD_STREAM_FLUSH_MS=250），立刻落地
+        fake_time.now = 160
+        uart.rx.extend(frame(ns, 0, 0, 0, ns["STATE_LANDED"]))
+        ns["poll_telemetry"]()
+        self.assertEqual(csv_log.flushes, 1)
+        self.assertFalse(csv_log.closed)
+
+        ns["update_recording"](FakeStreamImg())
+        self.assertEqual(vid_log.flushes, 1)
+        self.assertFalse(vid_log.closed)
+
+    def test_prepare_record_paths_caches_numbers_and_avoids_launch_scan(self):
+        """prepare_record_paths 预扫后，起飞首帧不再从 1 循环 os.stat。"""
+        ns, fake_time, uart = load_logic()
+        existing = {
+            "/sdcard/telem_00001.csv",
+            "/sdcard/telem_00002.csv",
+            "/sdcard/rec_00001.mjpeg",
+            "/sdcard/rec_00002.bin",
+        }
+        stat_calls = []
+
+        def fake_stat(p):
+            stat_calls.append(p)
+            if p in existing:
+                return (0,)
+            raise OSError(2)
+
+        ns["os"] = types.SimpleNamespace(stat=fake_stat)
+        ns["record_dir"] = "/sdcard"
+        ns["prepare_record_paths"]("/sdcard")
+        self.assertEqual(ns["next_telem_num"], 3)
+        self.assertEqual(ns["next_rec_num"], 3)
+
+        # 清空计数，模拟起飞首帧：只应确认 00003 槽位，不从 00001 重扫
+        stat_calls.clear()
+        fake_time.now = 100
+        uart.rx.extend(frame(ns, 0, 0, 0, ns["STATE_LAUNCHED"]))
+        ns["poll_telemetry"]()
+        ns["update_recording"](FakeStreamImg())
+
+        self.assertEqual(stat_calls, [
+            "/sdcard/telem_00003.csv",
+            "/sdcard/rec_00003.mjpeg",
+            "/sdcard/rec_00003.bin",
+        ])
+        # 起飞首帧不写 record_err.txt（延迟到下一帧空闲周期）
+        err_logs = [f for f in FakeTextFile.instances if f.path.endswith("record_err.txt")]
+        self.assertEqual(err_logs, [])
 
 
 if __name__ == "__main__":

@@ -33,11 +33,19 @@ RECORD_ENABLE = True
 #   2) 非 debug 且未检出落地 → 发射后 RECORD_MAX_FROM_LAUNCH_MS 兜底
 #   3) debug 且未检出落地 → 不设时间停止点，只等落地
 #   4) MAX_RECORD_MS 是任何情况下的绝对上限，防止 SD 写满
-LANDED_RECORD_TAIL_MS = 200
+LANDED_RECORD_TAIL_MS = 100
 RECORD_MAX_FROM_LAUNCH_MS = 3000
 MAX_RECORD_MS = 30000
-# 录像格式：True 直接编码成 MJPEG（.mjpeg，可播、小、快）；
-# False 或固件无 mjpeg 模块时退回 ImageIO 原生 RGB565（.bin，需导出）。
+# 录像后端模式（通过 RECORD_MODE 切换；RECORD_USE_MJPEG=False 时强制走 bin）：
+#   "stream" : 裸 MJPEG 字节流（.mjpeg，逐帧 compress 写二进制文件 + 定期 flush；
+#              不依赖 close() 回写 AVI 头，撞击掉电不坏文件，可用 tools/mjpeg_player.py 或 VLC 播放）
+#   "avi"    : OpenMV mjpeg.Mjpeg AVI 容器（.mjpeg，剪映等播放器直开，但依赖 close() 回写文件头）
+#   "bin"    : ImageIO 原生 RGB565 流（.bin，兜底格式）
+RECORD_MODE_STREAM = "stream"
+RECORD_MODE_AVI = "avi"
+RECORD_MODE_BIN = "bin"
+RECORD_MODE = RECORD_MODE_STREAM
+# 兼容开关：True 按 RECORD_MODE 执行；False 强制退回 ImageIO 原生 RGB565（.bin）。
 # 实测（OPENMV4 / STM32H743, QVGA RGB565, tools/bench_encode.py）：
 #   snapshot 25.4 ms（固定成本，与录像无关）
 #   ImageIO 原始帧 25.2 ms/帧 150.0 KB
@@ -55,14 +63,21 @@ RECORD_JPEG_QUALITY = 60
 # 代价：视频 160x120，叠加层文字会糊——遥测 CSV 里有完整数据，不影响事后分析。
 # 想看 320x240 就把这里改回 1，但要接受随时可能降级成 .bin。
 RECORD_POOL_DIV = 2
-# 隔帧录像（2026-11-20 由 33 调至 66）：15 fps 录像足够轨迹复盘，
-# 一半的帧跳过 mean_pool + JPEG 编码 + 写卡，把主循环帧率从 ~26 fps 提到 ~33 fps，
-# 同步降低视觉帧间隔与控制延迟；遥测 CSV 仍保持满 50 Hz。
-RECORD_INTERVAL_MS = 66
+# 隔帧录像（2026-12-10 由 66 调至 50，并改用写前时间戳判间隔）：
+# 旧版用写后时间戳 + 66 ms 实际退化成 3 帧一录（76 ms，约 12.4 fps）；
+# 改为写前时间戳 + 50 ms 后，22+30 ms 稳定落到 2 帧一录（约 18~19 fps），
+# 主循环仍保持 ~38 fps，遥测 CSV 保持满 50 Hz。
+RECORD_INTERVAL_MS = 50
+# 裸 MJPEG 流定期 flush 间隔（毫秒）：撞击掉电时最多损失这一小段尾帧。
+RECORD_STREAM_FLUSH_MS = 250
+# ImageIO (.bin) 同步间隔（毫秒）
 RECORD_SYNC_MS = 1000
 TELEM_TIMEOUT_MS = 300
 TELEM_LOG_ENABLE = True
-TELEM_LOG_SYNC_MS = 1000
+# CSV 定期 flush 间隔（2026-12-10 由 1000 降至 200）：
+# 12.10 00007 撞击断电时精确截断在 1021 ms（首次 1000 ms flush），后续下降段全丢；
+# 降到 200 ms 并配合落地瞬间立即 flush，最大限度保住下降段数据。
+TELEM_LOG_SYNC_MS = 200
 
 # 0: no overlay, 1: target box + FPS + state line, 2: full debug text
 OVERLAY_LEVEL = 1
@@ -397,6 +412,7 @@ def poll_telemetry():
     global telem_frames
     global mode
     global flight_seen, descent_seen_ms, landed_seen_ms, record_done
+    global telem_log_done, telem_landed_flushed
 
     got = 0
     n = uart.any()
@@ -482,11 +498,16 @@ def poll_telemetry():
         if STATE_LAUNCHED <= telem_state <= STATE_DESCENT:
             # 新一轮起飞：若上一轮的落地标志还在，先清干净。
             # 否则 record_should_stop 会拿旧时间戳立即返回 True，
-            # 录像只写出文件头（约 1 KB）就结束。
+            # 录像只写出文件头（约 1 KB）就结束；同时必须复位 telem_log_done，
+            # 否则不重启 OpenMV 连续发射第二发时 CSV 会永久停写并与录像错号。
             if landed_seen_ms is not None:
+                if telem_log_stream is not None:
+                    stop_telemetry_log()
                 landed_seen_ms = None
                 descent_seen_ms = None
                 record_done = False
+                telem_log_done = False
+                telem_landed_flushed = False
             flight_seen = True
         if telem_state == STATE_DESCENT and descent_seen_ms is None:
             descent_seen_ms = time.ticks_ms()
@@ -600,8 +621,9 @@ record_name = None
 record_stream = None
 recording = False
 record_is_mjpeg = False
-# MJPEG 写入失败过一次后置 True，之后一律用 ImageIO 写 .bin。
-# 这样即使 mjpeg 模块在这块板子上有问题，也还能拿到原始帧。
+record_active_mode = RECORD_MODE_BIN
+# MJPEG（裸流或 AVI）写入失败过一次后置 True，之后一律用 ImageIO 写 .bin。
+# 这样即使编码路径在这块板子上有问题，也还能拿到原始帧。
 record_fallback_bin = False
 # 本次录像已成功写入的帧数。零帧 + 224 字节就是「一帧都没写进去」的铁证。
 record_frames = 0
@@ -611,11 +633,19 @@ record_done = False
 record_start_ms = None
 record_last_write_ms = None
 record_last_sync_ms = None
+record_landed_flushed = False
+record_pool_err_logged = False
+# 延迟到下一帧再写 record_err.txt 的 start 事件，避免起飞首帧与建文件/首帧编码叠加卡死。
+record_pending_start_event = None
+# 开机预扫并缓存下一可用编号，避免起飞瞬间在主循环里做多次 os.stat 扫号。
+next_telem_num = None
+next_rec_num = None
 telem_log_stream = None
 telem_log_path = None
 telem_log_start_ms = None
 telem_log_last_sync_ms = None
 telem_log_done = False
+telem_landed_flushed = False
 
 # SD 同步/flush 失败次数。同步只是掉电保险，失败不能让录制或记录中止，
 # 但要能在叠加层里看见，否则出了问题只能事后反推。
@@ -623,17 +653,60 @@ record_sync_err = 0
 telem_log_sync_err = 0
 
 
-def next_telemetry_path(dir_path):
+def find_next_telemetry_num(dir_path, start_n=1):
     base = dir_path.rstrip("/") if dir_path else "."
-    n = 1
+    n = max(1, start_n)
     while n < 100000:
         path = "%s/telem_%05d.csv" % (base, n)
         try:
             os.stat(path)
             n += 1
         except OSError:
-            return path
+            return n
     raise OSError("telemetry log file numbers exhausted")
+
+
+def next_telemetry_path(dir_path):
+    global next_telem_num
+    base = dir_path.rstrip("/") if dir_path else "."
+    start_n = next_telem_num if next_telem_num is not None else 1
+    n = find_next_telemetry_num(dir_path, start_n)
+    next_telem_num = n + 1
+    return "%s/telem_%05d.csv" % (base, n)
+
+
+def find_next_record_num(dir_path, start_n=1):
+    base = dir_path.rstrip("/") if dir_path else "."
+    n = max(1, start_n)
+    while n < 100000:
+        # 两种扩展名都查一遍：换格式后不能和旧文件撞号，否则会覆盖上次的录像
+        taken = False
+        for e in (".mjpeg", ".bin"):
+            try:
+                os.stat("%s/rec_%05d%s" % (base, n, e))
+                taken = True
+                break
+            except OSError:
+                pass
+        if not taken:
+            return n
+        n += 1
+    raise OSError("record file numbers exhausted")
+
+
+def prepare_record_paths(dir_path):
+    """开机地面待发态预扫可用文件编号，消除起飞首帧循环 os.stat 的卡顿。"""
+    global next_telem_num, next_rec_num
+    if dir_path is None:
+        return
+    try:
+        next_telem_num = find_next_telemetry_num(dir_path, 1)
+    except Exception:
+        next_telem_num = None
+    try:
+        next_rec_num = find_next_record_num(dir_path, 1)
+    except Exception:
+        next_rec_num = None
 
 
 def stop_telemetry_log():
@@ -649,6 +722,7 @@ def stop_telemetry_log():
 def append_telemetry_log(now_ms, frame_number):
     global telem_log_stream, telem_log_path
     global telem_log_start_ms, telem_log_last_sync_ms, telem_log_done
+    global telem_landed_flushed
 
     if not TELEM_LOG_ENABLE or record_dir is None or telem_log_done:
         return
@@ -679,6 +753,7 @@ def append_telemetry_log(now_ms, frame_number):
         telem_log_path = path
         telem_log_start_ms = now_ms
         telem_log_last_sync_ms = now_ms
+        telem_landed_flushed = False
         print("telemetry log start:", path)
 
     try:
@@ -729,6 +804,7 @@ def record_should_stop(now_ms, start_ms):
 
 def update_telemetry_log(now_ms):
     global telem_log_last_sync_ms, telem_log_done, telem_log_sync_err
+    global telem_landed_flushed
     if telem_log_stream is None:
         return
 
@@ -738,9 +814,16 @@ def update_telemetry_log(now_ms):
         print("telemetry log stop")
         return
 
-    if time.ticks_diff(now_ms, telem_log_last_sync_ms) >= TELEM_LOG_SYNC_MS:
+    # 落地瞬间立刻 flush 一次，不等 LANDED_RECORD_TAIL_MS，防止撞击断电丢掉下降段。
+    landed_now = (landed_seen_ms is not None and
+                  time.ticks_diff(landed_seen_ms, telem_log_start_ms) >= 0 and
+                  not telem_landed_flushed)
+    if (landed_now or
+            time.ticks_diff(now_ms, telem_log_last_sync_ms) >= TELEM_LOG_SYNC_MS):
         # 先推进时间戳：失败也只等下一个周期再试，避免每帧刷屏
         telem_log_last_sync_ms = now_ms
+        if landed_now:
+            telem_landed_flushed = True
         try:
             telem_log_stream.flush()
         except Exception as e:
@@ -765,22 +848,24 @@ def pick_record_dir():
     return None
 
 
-def log_record_event(stage, text):
+def log_record_event(stage, text, ts_ms=None):
     """把录像事件写进 SD 卡上的文本文件。
 
     现场往往没有串口，print 出来的信息会丢。写到卡上，飞完插电脑就能看到。
-    stage 取值：start / stop / open / write / retry。
+    stage 取值：start / stop / open / write / retry / pool。
     start 和 stop 都会记，所以哪怕文件只有 224 字节（零帧），
     也能从日志里看出是「开完就停」还是「第一帧写失败」。
     """
     if record_dir is None:
         return
+    if ts_ms is None:
+        ts_ms = time.ticks_ms()
     # 不用 with：显式 open/close 与 telem log 的写法一致，
     # 而且任何一步失败都只吞掉这一行日志，不影响录像主流程。
     stream = None
     try:
         stream = open(record_dir + "/record_err.txt", "a")
-        stream.write("%d,%s,%s\n" % (time.ticks_ms(), stage, text))
+        stream.write("%d,%s,%s\n" % (ts_ms, stage, text))
     except Exception:
         pass
     finally:
@@ -791,47 +876,86 @@ def log_record_event(stage, text):
                 pass
 
 
+def flush_pending_record_start_event():
+    global record_pending_start_event
+    if record_pending_start_event is not None:
+        ts_ms, text = record_pending_start_event
+        record_pending_start_event = None
+        log_record_event("start", text, ts_ms=ts_ms)
+
+
 def log_record_error(stage, exc):
     """录像异常日志，等价于 log_record_event(stage, str(exc))。"""
     log_record_event(stage, exc)
 
 
+def resolve_record_mode():
+    """解析当前实际生效的录像后端：stream / avi / bin。"""
+    if record_fallback_bin or (not RECORD_USE_MJPEG):
+        return RECORD_MODE_BIN
+    if RECORD_MODE == RECORD_MODE_BIN:
+        return RECORD_MODE_BIN
+    if RECORD_MODE == RECORD_MODE_AVI:
+        return RECORD_MODE_AVI if mjpeg is not None else RECORD_MODE_BIN
+    return RECORD_MODE_STREAM
+
+
 def record_extension():
-    """当前录像扩展名：MJPEG 可直接播，原生流需要导出。
+    """当前录像扩展名：stream 与 avi 均用 .mjpeg，原生流用 .bin。
 
     降级后必须返回 .bin，否则会用 ImageIO 写出一个扩展名叫 .mjpeg、
     内容却是原始 RGB565 的文件，播放器和导出脚本都会认错。
     """
-    if record_fallback_bin:
-        return ".bin"
-    return ".mjpeg" if (RECORD_USE_MJPEG and mjpeg is not None) else ".bin"
+    return ".bin" if resolve_record_mode() == RECORD_MODE_BIN else ".mjpeg"
 
 
 def next_record_path(dir_path):
+    global next_rec_num
     base = dir_path.rstrip("/") if dir_path else "."
     ext = record_extension()
-    n = 1
-    while n < 100000:
-        # 两种扩展名都查一遍：换格式后不能和旧文件撞号，否则会覆盖上次的录像
-        taken = False
-        for e in (".mjpeg", ".bin"):
-            try:
-                os.stat("%s/rec_%05d%s" % (base, n, e))
-                taken = True
-                break
-            except OSError:
-                pass
-        if not taken:
-            return "%s/rec_%05d%s" % (base, n, ext)
-        n += 1
-    raise OSError("record file numbers exhausted")
+    start_n = next_rec_num if next_rec_num is not None else 1
+    n = find_next_record_num(dir_path, start_n)
+    next_rec_num = n + 1
+    return "%s/rec_%05d%s" % (base, n, ext)
+
+
+def encode_jpeg_bytes(img, quality):
+    """把 OpenMV Image 编码成原始 JPEG 字节视图（零拷贝优先），供裸 MJPEG 流写入。"""
+    if hasattr(img, "compress"):
+        jimg = img.compress(quality=quality)
+        if jimg is None:
+            jimg = img
+    elif hasattr(img, "to_jpeg"):
+        jimg = img.to_jpeg(quality=quality)
+        if jimg is None:
+            jimg = img
+    else:
+        raise OSError("image has no compress/to_jpeg")
+    if hasattr(jimg, "bytearray"):
+        return jimg.bytearray()
+    return jimg
+
+
+def open_avi_mjpeg(path):
+    """构造 OpenMV AVI MJPEG 写流，池化开启时传入缩减后的宽高。"""
+    if RECORD_POOL_DIV > 1:
+        w = BLOB_ROI[2] // RECORD_POOL_DIV
+        h = BLOB_ROI[3] // RECORD_POOL_DIV
+        try:
+            return mjpeg.Mjpeg(path, width=w, height=h)
+        except TypeError:
+            # 兼容不接受 width/height 关键字参数的旧固件或测试桩
+            return mjpeg.Mjpeg(path)
+    return mjpeg.Mjpeg(path)
 
 
 def start_recording():
     global record_path, record_name, record_stream
-    global recording, record_start_ms, record_is_mjpeg, record_frames
-    global record_last_write_ms, record_last_sync_ms
+    global recording, record_start_ms, record_is_mjpeg, record_active_mode
+    global record_frames, record_last_write_ms, record_last_sync_ms
     global landed_seen_ms, descent_seen_ms, record_interval_ms
+    global record_landed_flushed, record_pool_err_logged
+    global record_pending_start_event
 
     if not RECORD_ENABLE or record_dir is None:
         return
@@ -842,11 +966,15 @@ def start_recording():
     landed_seen_ms = None
     descent_seen_ms = None
 
+    active_mode = resolve_record_mode()
     path = next_record_path(record_dir)
-    # 降级后强制走 ImageIO，不再尝试 mjpeg
-    use_mjpeg = (record_extension() == ".mjpeg") and (not record_fallback_bin)
     try:
-        stream = mjpeg.Mjpeg(path) if use_mjpeg else image.ImageIO(path, "w")
+        if active_mode == RECORD_MODE_STREAM:
+            stream = open(path, "wb")
+        elif active_mode == RECORD_MODE_AVI:
+            stream = open_avi_mjpeg(path)
+        else:
+            stream = image.ImageIO(path, "w")
     except Exception as e:
         print("[DEBUG] record open fail:", e)
         log_record_error("open", e)
@@ -855,26 +983,35 @@ def start_recording():
     record_stream = stream
     record_path = path
     record_name = path.split("/")[-1]
-    record_is_mjpeg = use_mjpeg
-    record_interval_ms = (RECORD_INTERVAL_MS if use_mjpeg
+    record_active_mode = active_mode
+    record_is_mjpeg = (active_mode != RECORD_MODE_BIN)
+    record_interval_ms = (RECORD_INTERVAL_MS if record_is_mjpeg
                           else RECORD_INTERVAL_BIN_MS)
     recording = True
     record_frames = 0
     record_start_ms = time.ticks_ms()
     record_last_write_ms = None
     record_last_sync_ms = record_start_ms
-    log_record_event("start", "%s fmt=%s div=%d" %
-                     (path, "mjpeg" if use_mjpeg else "bin",
-                      RECORD_POOL_DIV if use_mjpeg else 1))
+    record_landed_flushed = False
+    record_pool_err_logged = False
+    # 延迟到下一帧非写卡周期再落盘 start 日志，避免起飞首帧与建文件/首帧编码叠加卡死。
+    record_pending_start_event = (
+        record_start_ms,
+        "%s fmt=%s div=%d" % (path, active_mode,
+                              RECORD_POOL_DIV if record_is_mjpeg else 1),
+    )
 
     if led is not None:
         led.on()
 
-    print("record start:", path)
+    print("record start:", path, active_mode)
 
 
 def stop_recording(reason="?"):
     global record_stream, recording
+
+    # 先把尚未落盘的 start 日志补齐，确保日志里永远 start 在 stop 之前。
+    flush_pending_record_start_event()
 
     # 无论哪条路径停，都留下「停的原因 + 已写帧数」。
     # 零帧就是第一帧都没写进去，跟「写到一半被打断」能区分开。
@@ -896,10 +1033,22 @@ def stop_recording(reason="?"):
     print("record stop")
 
 
+def write_record_frame(img):
+    """按当前后端写入单帧图像；供首次尝试与 GC 重试共用。"""
+    if record_active_mode == RECORD_MODE_STREAM:
+        data = encode_jpeg_bytes(img, RECORD_JPEG_QUALITY)
+        record_stream.write(data)
+    elif record_active_mode == RECORD_MODE_AVI:
+        record_stream.write(img, quality=RECORD_JPEG_QUALITY)
+    else:
+        record_stream.write(img)
+
+
 def update_recording(img):
     global recording, record_done, record_frames
     global record_last_write_ms, record_last_sync_ms, record_sync_err
     global record_is_mjpeg, record_fallback_bin, record_interval_ms
+    global record_landed_flushed, record_pool_err_logged, next_rec_num
 
     if not RECORD_ENABLE:
         return
@@ -924,7 +1073,14 @@ def update_recording(img):
 
     if (record_interval_ms > 0 and record_last_write_ms is not None and
             time.ticks_diff(now, record_last_write_ms) < record_interval_ms):
+        # 利用跳过写帧的空闲周期把延迟的 start 日志落盘，不拖慢起飞首帧。
+        flush_pending_record_start_event()
         return
+
+    # 若 interval=0 或长时间跳帧后再次写帧，在写第 2 帧前也补落盘 start 日志。
+    if record_frames >= 1:
+        flush_pending_record_start_event()
+
     # 注意：Compression Failed! 缺的是 fb_alloc 帧缓冲池，不是 gc 管的堆。
     # mem_free 预检看不到 fb_alloc，对这个错误基本无效——留着只当顺带防一下
     # Python 侧真的 OOM。真正的兜底是下面的 .bin 降级。
@@ -935,22 +1091,24 @@ def update_recording(img):
         gc.disable()
 
     # 录像前把画面均值池化，给 JPEG 编码器腾出 fb_alloc（见 RECORD_POOL_DIV 注释）。
-    # 只对 mjpeg 做：.bin 走原始帧，池化会让 150 KB 的帧缩成 38 KB，反而丢了分辨率。
+    # 只对 mjpeg（stream/avi）做：.bin 走原始帧，池化会让 150 KB 的帧缩成 38 KB，反而丢了分辨率。
+    # 必须接住返回值（部分固件 mean_pool 返回新图像对象），且出错记日志不再静默吞掉。
     # 这一步必须在两次 write 尝试之前完成，否则重试时会再池化一次变成 80x60。
-    if record_is_mjpeg and RECORD_POOL_DIV > 1:
+    if record_is_mjpeg and RECORD_POOL_DIV > 1 and hasattr(img, "mean_pool"):
         try:
-            img.mean_pool(RECORD_POOL_DIV, RECORD_POOL_DIV)
-        except Exception:
-            pass
+            pooled = img.mean_pool(RECORD_POOL_DIV, RECORD_POOL_DIV)
+            if pooled is not None:
+                img = pooled
+        except Exception as e:
+            if not record_pool_err_logged:
+                record_pool_err_logged = True
+                log_record_error("pool", e)
+                print("[DEBUG] record mean_pool err:", e)
 
     write_ok = False
     write_err = None
     try:
-        # MJPEG 边编码边写；原始流直接追加帧数据。
-        if record_is_mjpeg:
-            record_stream.write(img, quality=RECORD_JPEG_QUALITY)
-        else:
-            record_stream.write(img)
+        write_record_frame(img)
         write_ok = True
         record_frames += 1
     except Exception:
@@ -960,10 +1118,7 @@ def update_recording(img):
         gc.collect()
         gc.disable()
         try:
-            if record_is_mjpeg:
-                record_stream.write(img, quality=RECORD_JPEG_QUALITY)
-            else:
-                record_stream.write(img)
+            write_record_frame(img)
             write_ok = True
             record_frames += 1
             log_record_event("retry", "%s frame=%d ok" % (record_name, record_frames))
@@ -972,39 +1127,56 @@ def update_recording(img):
             write_err = e2
 
     if not write_ok:
-        # 两次都失败：写失败会破坏 MJPEG 流，重试没有意义。
+        # 两次都失败：写失败会破坏当前流，重试没有意义。
         print("[DEBUG] record write err:", write_err)
         log_record_error("write", write_err)
         was_mjpeg = record_is_mjpeg
         failed_path = record_path
         stop_recording("write_fail")
         if was_mjpeg and (not record_fallback_bin):
-            # MJPEG 连第一帧都写不进去：这块板子上该格式不可用。
-            # 删掉只有文件头的残片，改成 ImageIO 重新开一段，至少能拿到画面。
+            # MJPEG 写不进去：删掉残片，改成 ImageIO 重新开一段，至少能拿到画面。
             record_fallback_bin = True
             try:
                 os.remove(failed_path)
             except Exception:
                 pass
+            # 残片已删，退回编号缓存以便 .bin 复用同一发号
+            next_rec_num = None
             print("[DEBUG] mjpeg unusable, falling back to ImageIO")
             start_recording()
             return
         record_done = True
         return
 
-    record_last_write_ms = time.ticks_ms()
+    # 记录写前时间戳 now 而非写后 ticks_ms()，避免把 10 ms 写卡耗时算进间隔导致掉档成 3 帧一录。
+    record_last_write_ms = now
 
-    if time.ticks_diff(record_last_write_ms,
-                       record_last_sync_ms) >= RECORD_SYNC_MS:
-        # sync 只是掉电保险。失败就跳过这一次，下个周期再试——
+    sync_now = time.ticks_ms()
+    landed_now = (landed_seen_ms is not None and
+                  time.ticks_diff(landed_seen_ms, record_start_ms) >= 0 and
+                  not record_landed_flushed)
+    sync_period = (RECORD_STREAM_FLUSH_MS
+                   if record_active_mode == RECORD_MODE_STREAM
+                   else RECORD_SYNC_MS)
+
+    if (landed_now or
+            time.ticks_diff(sync_now, record_last_sync_ms) >= sync_period):
+        # sync/flush 只是掉电保险。失败就跳过这一次，下个周期再试——
         # 绝不能因为一次同步失败就结束整段录像。
-        record_last_sync_ms = record_last_write_ms
+        record_last_sync_ms = sync_now
+        if landed_now:
+            record_landed_flushed = True
         try:
-            if hasattr(record_stream, "sync"):
+            if record_active_mode == RECORD_MODE_STREAM:
+                if hasattr(record_stream, "flush"):
+                    record_stream.flush()
+            elif hasattr(record_stream, "sync"):
                 record_stream.sync()
             elif (not record_is_mjpeg) and hasattr(os, "sync"):
-                # MJPEG 单帧只有 5~8 KB，靠 close() 收尾即可；
-                # 每秒 os.sync() 会阻塞几十毫秒，得不偿失。
+                # AVI 模式下单帧较小，飞行中不做全盘 os.sync() 阻塞；
+                # 仅在 .bin 或落地瞬间尽量刷盘。
+                os.sync()
+            elif landed_now and hasattr(os, "sync"):
                 os.sync()
         except Exception as e:
             record_sync_err += 1
@@ -1214,6 +1386,7 @@ telem_idx = 0
 
 record_dir = pick_record_dir() if (RECORD_ENABLE or TELEM_LOG_ENABLE) else None
 print("RECORD_DIR =", record_dir)
+prepare_record_paths(record_dir)
 
 # 主循环里关闭自动 GC，避免它在任意一帧触发造成 10~30 ms 抖动；
 # 改为每 GC_COLLECT_INTERVAL 帧手动收一次。
