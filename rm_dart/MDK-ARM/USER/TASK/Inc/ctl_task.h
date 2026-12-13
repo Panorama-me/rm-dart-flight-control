@@ -150,7 +150,7 @@ extern "C" {
 #define DART_MODE_YAW                         2U
 #define DART_MODE_BOTH                        3U
 #define DART_MODE_DEBUG                       4U   /* 台架调试：不检起飞、不驱舵机，仅上报指令 */
-#define DART_MODE                            DART_MODE_DEBUG
+#define DART_MODE                            DART_MODE_BOTH
 
 #define DART_IMAGE_WIDTH_PX                  320.0f    /* OpenMV 输出 QVGA 宽度 */
 #define DART_IMAGE_HEIGHT_PX                 240.0f    /* OpenMV 输出 QVGA 高度 */
@@ -240,7 +240,7 @@ extern "C" {
 #define DART_ASCENT_PITCH_LIFT_US             150.0f                /* 阶段1 固定抬升输出（微秒） */
 
 /* ------------------------------ 下降段 ---------------------------------- */
-#define DART_DESCENT_PITCH_THRESHOLD_DEG      (5.0f)                /* 俯仰角低于此值判入下降段（度） */
+#define DART_DESCENT_PITCH_THRESHOLD_DEG      (8.0f)                /* 俯仰角低于此值判入下降段（度，2026-12-14 由 5 提至 8 拉长视觉窗） */
 #define DART_DESCENT_CONFIRM_COUNT               25U                /* 连续满足次数确认进入下降 */
 #define DART_DESCENT_GLIDE_ENABLE                1U                 /* 无目标时启用滑翔速率环 */
 #define DART_YAW_ABS_LOCK_ENABLE                 0U                 /* 1=脱锁保持最佳航向，0=已跟踪过则锁存脱锁瞬间航向、未见目标回发射航向 */
@@ -251,9 +251,9 @@ extern "C" {
 #define DART_YAW_BEST_CONFIRM_FRAMES             2U                 /* 连续改善帧数门限，防单帧跳变 */
 #define DART_DESCENT_UNLOCK_LOST_FRAMES          2U                 /* 连续丢视觉帧达此值即脱锁（约 60 ms） */
 /* 俯仰速率环（滑翔/视觉共用）：rate_cmd = clamp(GAIN * (pitch - target)), out = KD * (rate_cmd - gy) */
-#define DART_GLIDE_PITCH_DEG                (-28.0f)   /* 基准滑翔俯仰角（度，2026-11-21 放缓预俯冲给 yaw 留时间） */
+#define DART_GLIDE_PITCH_DEG                (-31.0f)   /* 基准滑翔俯仰角（度，2026-12-14 折中 -28 偏高与 -35 砸短） */
 #define DART_GLIDE_RATE_GAIN                  2.5f     /* 滑翔段角度->速率增益（1/秒） */
-#define DART_GLIDE_MAX_RATE                  45.0f     /* 滑翔段最大低头速率（度/秒） */
+#define DART_GLIDE_MAX_RATE                  58.0f     /* 滑翔段最大低头速率（度/秒，2026-12-14 折中 45 偏慢与 70 过冲） */
 #define DART_VISION_PITCH_RATE_GAIN           8.0f     /* 视觉段角度->速率增益（1/秒） */
 #define DART_VISION_PITCH_MAX_RATE          80.0f     /* 视觉段最大低头速率（度/秒） */
 #define DART_GLIDE_RATE_KD                    2.5f     /* 俯仰速率环增益（微秒/(度/秒)） */
@@ -333,12 +333,12 @@ extern "C" {
 #define DART_YAW_PN_MODE_RATE                    1
 #define DART_YAW_PN_MODE_AOA                     2
 #define DART_YAW_PN_MODE                         DART_YAW_PN_MODE_RATE
-#define DART_PN_N                                3.0f   /* 比例导引系数 */
+#define DART_PN_N                                6.5f   /* 比例导引系数（2026-12-14 仿真+实测折中：7.0 快、9.0 摆尾） */
 #define DART_PN_SIGN                             1.0f   /* +1 = INS 系左转为正，与 yaw_u 同号 */
 #define DART_PN_RATE_MAX                       150.0f   /* 速率指令限幅（度/秒，放宽防大 gz 时过早松舵） */
 #define DART_PN_K_RATE                          12.0f   /* 速率环增益（微秒/(度/秒)，2026-11-21 由 8 提至 12 增强大角度转向） */
 #define DART_PN_K_LOS                            2.5f   /* 纯视线角居中项（1/秒） */
-#define DART_PN_OUT_MAX                        350.0f   /* 速率型 PN 偏航输出限幅（微秒，2026-11-21 由 250 放宽） */
+#define DART_PN_OUT_MAX                        280.0f   /* 速率型 PN 偏航输出限幅（微秒，2026-12-14 控单舵混控失速） */
 #define DART_PN_TRIM_FF_MAX_US                  80.0f   /* 继承上升段 yaw 积分配平前馈限幅（微秒） */
 #define DART_PN_RATE_LPF_RC_S                    0.0f   /* 可选视线速率低通（秒）；方案 A 下设 0 省滞后 */
 
@@ -352,9 +352,9 @@ extern "C" {
      (DART_PITCH_GUIDANCE_MODE != DART_PITCH_GUIDANCE_PN))
 #error "Invalid DART_PITCH_GUIDANCE_MODE"
 #endif
-#define DART_PITCH_PN_N                          1.2f   /* 俯仰比例导引系数（2026-11-21 由 3.0 降至 1.2，防重力弯曲导致顶边脱锁） */
+#define DART_PITCH_PN_N                          2.2f   /* 俯仰比例导引系数（2026-12-14 折中 1.2 压不住与 3.2 砸短） */
 #define DART_PITCH_PN_K_LOS                      6.0f   /* 俯仰纯视线角居中项（1/秒，2026-11-21 由 3.0 提至 6.0 托住目标） */
-#define DART_PITCH_PN_K_RATE                     3.0f   /* 俯仰速率环增益（微秒/(度/秒)） */
+#define DART_PITCH_PN_K_RATE                     4.5f   /* 俯仰速率环增益（微秒/(度/秒)，2026-12-14 提刚度降重力静差） */
 #define DART_PITCH_PN_RATE_MAX                 120.0f   /* 俯仰期望速率限幅（度/秒）；输出仍受 -150/+250 us 保护 */
 
 /* yaw 攻角增益（MODE 2）：G(|dpsi|) = MIN + (MAX - MIN)*|dpsi|/(|dpsi| + HALF)，叠加于 PID 输入 */
@@ -374,7 +374,7 @@ extern "C" {
 #define DART_PITCH_MODE_LIFT_PID                1U
 #define DART_PITCH_MODE_LIFT_BANG               2U
 #ifndef DART_ASCENT_PITCH_MODE
-#define DART_ASCENT_PITCH_MODE                  DART_PITCH_MODE_LIFT_PID
+#define DART_ASCENT_PITCH_MODE                  DART_PITCH_MODE_HOLD
 #endif
 /* 阶段2 参数：PULL_US 仅 LIFT_BANG 用；STOP_DEG 为两种策略共用的停止/目标角 */
 #define DART_ASCENT_PITCH_PULL_US               0.0f    /* LIFT_BANG 固定抬头输出（微秒） */

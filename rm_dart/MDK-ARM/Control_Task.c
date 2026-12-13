@@ -261,16 +261,16 @@ static void set_servo_compare(uint8_t index, uint16_t pulse_us)
     switch (index)
     {
     case 0U:
-        __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_2, pulse_us);
+        __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_3, pulse_us);
         break;
     case 1U:
-        __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, pulse_us);
+        __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_2, pulse_us);
         break;
     case 2U:
-        __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_4, pulse_us);
+        __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, pulse_us);
         break;
     default:
-        __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_3, pulse_us);
+        __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_4, pulse_us);
         break;
     }
 }
@@ -1000,18 +1000,6 @@ static float yaw_abs_output_deg(void)
     return DartControl.telemetry.launch_yaw_deg;
 }
 
-#if DART_ASCENT_PITCH_MODE == DART_PITCH_MODE_HOLD
-/* 未启用 pitch 补偿时的俯仰自稳：保持起飞瞬间的俯仰角。
-   与 yaw/roll 自稳使用同一套思路，只是各轴角度不跨 ±180 度归一化。 */
-static float calculate_pitch_hold(const INS_t *ins)
-{
-    float error = DartControl.telemetry.launch_pitch_deg -
-                  DART_INS_PITCH_DEG(ins);
-    return calculate_axis_pid(&DartControl.pitch_pid, error,
-                              DART_INS_PITCH_RATE_RAD_S(ins));
-}
-#endif
-
 /* 横滚参考角：固定为 DART_ROLL_HOLD_DEG（0°），即机翼水平。
    原来在未启用补偿时保持起飞横滚角，会把发射架的初始倾斜带入整段飞行。 */
 static float roll_reference_deg(void)
@@ -1109,9 +1097,10 @@ static void run_ascent_stabilization(const INS_t *ins)
 
     /* ---------- pitch：三种策略，由 DART_ASCENT_PITCH_MODE 选择 ---------- */
 #if DART_ASCENT_PITCH_MODE == DART_PITCH_MODE_HOLD
-    /* 策略 0：不补偿，纯 PID 保持起飞瞬间的俯仰角。 */
-    pitch_output = calculate_pitch_hold(ins);
-    output_pitch_deg = DartControl.telemetry.launch_pitch_deg;
+    /* 策略 0：不补偿也不自稳，不调用 PID，pitch 输出恒为 0。 */
+    (void)pitch_deg;
+    pitch_output = 0.0f;
+    output_pitch_deg = 0.0f;
 #else
     if (!DartControl.ascent_pitch_done)
     {
