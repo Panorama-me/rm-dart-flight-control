@@ -251,15 +251,21 @@ extern "C" {
 #define DART_YAW_BEST_CONFIRM_FRAMES             2U                 /* 连续改善帧数门限，防单帧跳变 */
 #define DART_DESCENT_UNLOCK_LOST_FRAMES          2U                 /* 连续丢视觉帧达此值即脱锁（约 60 ms） */
 /* 俯仰速率环（滑翔/视觉共用）：rate_cmd = clamp(GAIN * (pitch - target)), out = KD * (rate_cmd - gy) */
-#define DART_GLIDE_PITCH_DEG                (-31.0f)   /* 基准滑翔俯仰角（度，2026-12-14 折中 -28 偏高与 -35 砸短） */
+#define DART_GLIDE_PITCH_DEG                (-29.0f)   /* 基准滑翔俯仰角（度，2026-12-26 由 -31 回调至 -29 保护下降高度余量） */
 #define DART_GLIDE_RATE_GAIN                  2.5f     /* 滑翔段角度->速率增益（1/秒） */
-#define DART_GLIDE_MAX_RATE                  58.0f     /* 滑翔段最大低头速率（度/秒，2026-12-14 折中 45 偏慢与 70 过冲） */
+#define DART_GLIDE_MAX_RATE                  50.0f     /* 滑翔段最大低头速率（度/秒，2026-12-26 实测 48~51 甜区） */
 #define DART_VISION_PITCH_RATE_GAIN           8.0f     /* 视觉段角度->速率增益（1/秒） */
 #define DART_VISION_PITCH_MAX_RATE          80.0f     /* 视觉段最大低头速率（度/秒） */
 #define DART_GLIDE_RATE_KD                    2.5f     /* 俯仰速率环增益（微秒/(度/秒)） */
-/* 不对称限幅：低头侧实测 >17 度力矩反转，150 us=13.5 度留余量；抬头侧刹车允许至 250 us */
-#define DART_GLIDE_MAX_OUTPUT_DOWN_US       150.0f   /* 低头侧限幅（微秒） */
-#define DART_GLIDE_MAX_OUTPUT_UP_US         250.0f   /* 抬头侧限幅（微秒） */
+/* 不对称限幅：低头侧收紧至 125 us 抑初锁猛砸与大俯冲；抬头侧放宽至 280 us 缓解末段饱和 */
+#define DART_GLIDE_MAX_OUTPUT_DOWN_US       125.0f   /* 低头侧限幅（微秒） */
+#define DART_GLIDE_MAX_OUTPUT_UP_US         280.0f   /* 抬头侧限幅（微秒） */
+/* 下降段安全保护（2026-12-26 13 发实飞复盘补强） */
+#define DART_DESCENT_UNLOCK_YAW_LEAD_S        0.08f  /* 脱锁锁存航向制动提前时间（秒），抑制高速转弯脱锁反甩 */
+#define DART_DESCENT_UNLOCK_YAW_LEAD_MAX_DEG  8.0f   /* 脱锁锁存航向制动提前量上限（度） */
+#define DART_DESCENT_UNLOCK_PITCH_MIN_DEG   (-31.0f) /* 视觉脱锁锁存俯仰角下限（度） */
+#define DART_DESCENT_UNLOCK_PITCH_MAX_DEG   (-15.0f) /* 视觉脱锁锁存俯仰角上限（度），防末段切 -31 度栽地 */
+#define DART_PITCH_PN_MAX_DIVE_DEG          (-42.0f) /* 俯仰 PN 下压角保护阈值（度），低于此角禁继续压头防滚转耦合 */
 
 /* ------------------------------ 落地检测 -------------------------------- */
 /* 下降段三轴合成角速率突增。
@@ -333,12 +339,12 @@ extern "C" {
 #define DART_YAW_PN_MODE_RATE                    1
 #define DART_YAW_PN_MODE_AOA                     2
 #define DART_YAW_PN_MODE                         DART_YAW_PN_MODE_RATE
-#define DART_PN_N                                6.5f   /* 比例导引系数（2026-12-14 仿真+实测折中：7.0 快、9.0 摆尾） */
+#define DART_PN_N                                6.5f   /* 比例导引系数（2026-12-26 实测 6.5 零早脱框，7.0/7.5 窄视场易撞边） */
 #define DART_PN_SIGN                             1.0f   /* +1 = INS 系左转为正，与 yaw_u 同号 */
 #define DART_PN_RATE_MAX                       150.0f   /* 速率指令限幅（度/秒，放宽防大 gz 时过早松舵） */
 #define DART_PN_K_RATE                          12.0f   /* 速率环增益（微秒/(度/秒)，2026-11-21 由 8 提至 12 增强大角度转向） */
-#define DART_PN_K_LOS                            2.5f   /* 纯视线角居中项（1/秒） */
-#define DART_PN_OUT_MAX                        280.0f   /* 速率型 PN 偏航输出限幅（微秒，2026-12-14 控单舵混控失速） */
+#define DART_PN_K_LOS                            3.2f   /* 纯视线角居中护栏（1/秒，2026-12-26 由 2.5 提至 3.2 防撞边早脱框） */
+#define DART_PN_OUT_MAX                        240.0f   /* 速率型 PN 偏航输出限幅（微秒，2026-12-26 收紧至 240 控混控失速） */
 #define DART_PN_TRIM_FF_MAX_US                  80.0f   /* 继承上升段 yaw 积分配平前馈限幅（微秒） */
 #define DART_PN_RATE_LPF_RC_S                    0.0f   /* 可选视线速率低通（秒）；方案 A 下设 0 省滞后 */
 
@@ -352,10 +358,10 @@ extern "C" {
      (DART_PITCH_GUIDANCE_MODE != DART_PITCH_GUIDANCE_PN))
 #error "Invalid DART_PITCH_GUIDANCE_MODE"
 #endif
-#define DART_PITCH_PN_N                          2.2f   /* 俯仰比例导引系数（2026-12-14 折中 1.2 压不住与 3.2 砸短） */
-#define DART_PITCH_PN_K_LOS                      6.0f   /* 俯仰纯视线角居中项（1/秒，2026-11-21 由 3.0 提至 6.0 托住目标） */
+#define DART_PITCH_PN_N                          2.2f   /* 俯仰比例导引系数（2026-12-26 实测 3.8 初锁砸头过猛，回调至 2.2） */
+#define DART_PITCH_PN_K_LOS                      4.5f   /* 俯仰纯视线角居中项（1/秒，2026-12-26 由 6.0 降至 4.5 缓和初锁压头冲击） */
 #define DART_PITCH_PN_K_RATE                     4.5f   /* 俯仰速率环增益（微秒/(度/秒)，2026-12-14 提刚度降重力静差） */
-#define DART_PITCH_PN_RATE_MAX                 120.0f   /* 俯仰期望速率限幅（度/秒）；输出仍受 -150/+250 us 保护 */
+#define DART_PITCH_PN_RATE_MAX                 120.0f   /* 俯仰期望速率限幅（度/秒）；输出仍受 -125/+280 us 保护 */
 
 /* yaw 攻角增益（MODE 2）：G(|dpsi|) = MIN + (MAX - MIN)*|dpsi|/(|dpsi| + HALF)，叠加于 PID 输入 */
 #define DART_YAW_AOA_GAIN_MIN                   0.8f

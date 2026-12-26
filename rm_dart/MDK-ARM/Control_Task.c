@@ -23,9 +23,12 @@ static uint8_t debug_ref_valid;
 static float pn_omega_lpf;
 /* 下降段 MODE 1 偏航配平前馈：首次锁定目标时锁存上升段 yaw_pid.Iout，抵消气动偏置。 */
 static float yaw_pn_trim_ff;
-/* 下降段末端脱锁航向锁存：已锁定追踪后目标出视野时保持当前航向，不再回拉 launch_yaw。 */
+/* 下降段末端脱锁航向/俯仰锁存：已锁定追踪后目标出视野时保持当前姿态（航向带制动提前量），
+   避免回拉 launch_yaw 或切回 -29 度滑翔造成临撞前大幅反向打舵。 */
 static float descent_unlock_yaw_deg;
 static uint8_t descent_unlock_yaw_valid;
+static float descent_unlock_pitch_deg;
+static uint8_t descent_unlock_pitch_valid;
 #if DART_VISION_FILTER_MODE == DART_VISION_FILTER_EKF
 /* 方案 A 双轴：机体陀螺积分角历史缓冲（int_gz 左转为正、int_gy 低头为正，含 gx 离轴滚转补偿；
    不用欧拉 yaw，避免大俯冲角下 1/cos(pitch) 放大导致 gz 泄漏；共占 384 字节 RAM）。 */
@@ -1247,24 +1250,40 @@ static void run_descent_guidance(const INS_t *ins)
         pn_omega_lpf = 0.0f;   /* 无目标：清零低通历史 */
         if (DartControl.descent_vision_active)
         {
-            /* 视觉追踪后脱锁（常见于末端近距目标出视野）：锁存当前航向并继承配平，
-               避免回拉 launch_yaw 造成临撞前大幅反向打舵。 */
+            /* 视觉追踪后脱锁（常见于末端近距目标出视野或横向早脱框）：
+               1) 航向带制动提前量锁存并继承配平，抑制高速转弯脱锁后 yaw_pid 猛拉回头；
+               2) 俯仰锁存脱锁瞬间姿态（限幅 [-31, -15]），避免末段从抬头满舵突切滑翔栽地。 */
+            float unlock_gz_dps = DART_INS_YAW_RATE_RAD_S(ins) * DART_RAD_TO_DEG;
+            float yaw_lead_deg = constrain_float(
+                DART_DESCENT_UNLOCK_YAW_LEAD_S * unlock_gz_dps,
+                -DART_DESCENT_UNLOCK_YAW_LEAD_MAX_DEG,
+                DART_DESCENT_UNLOCK_YAW_LEAD_MAX_DEG);
+
             DartControl.descent_vision_active = 0U;
             reset_pid(&DartControl.yaw_vision_pid);
             reset_pid(&DartControl.pitch_vision_pid);
-            descent_unlock_yaw_deg = ins->Yaw;
+            descent_unlock_yaw_deg = wrap_180(ins->Yaw + yaw_lead_deg);
             descent_unlock_yaw_valid = 1U;
+            descent_unlock_pitch_deg = constrain_float(
+                DART_INS_PITCH_DEG(ins),
+                DART_DESCENT_UNLOCK_PITCH_MIN_DEG,
+                DART_DESCENT_UNLOCK_PITCH_MAX_DEG);
+            descent_unlock_pitch_valid = 1U;
             reset_pid(&DartControl.yaw_pid);
             DartControl.yaw_pid.Iout = yaw_pn_trim_ff;
         }
 #if DART_DESCENT_GLIDE_ENABLE
-        /* 无目标/链路中断：滑翔速率环，缓慢拉向基准滑翔角。 */
+        /* 无目标/链路中断：未见过目标时走基准滑翔角，已追踪脱锁则保持脱锁俯仰角。 */
         if (DART_MODE != DART_MODE_YAW)
         {
+            float glide_target_pitch = descent_unlock_pitch_valid
+                                       ? descent_unlock_pitch_deg
+                                       : DART_GLIDE_PITCH_DEG;
+
             DartControl.telemetry.pitch_output_us =
-                glide_pitch_output(ins, DART_GLIDE_PITCH_DEG);
-            DartControl.telemetry.output_pitch_deg = DART_GLIDE_PITCH_DEG;
-            DartControl.telemetry.target_pitch_deg = DART_GLIDE_PITCH_DEG;
+                glide_pitch_output(ins, glide_target_pitch);
+            DartControl.telemetry.output_pitch_deg = glide_target_pitch;
+            DartControl.telemetry.target_pitch_deg = glide_target_pitch;
             DartControl.telemetry.yaw_output_us = yaw_unlock_output(ins);
             dbg_pn_omega = 0.0f;
             DartControl.telemetry.output_yaw_deg =
@@ -1348,6 +1367,7 @@ static void run_descent_guidance(const INS_t *ins)
         reset_pid(&DartControl.pitch_vision_pid);
         DartControl.descent_vision_active = 1U;
         descent_unlock_yaw_valid = 0U;
+        descent_unlock_pitch_valid = 0U;
     }
     DartControl.descent_target_seen = 1U;
 
@@ -1479,7 +1499,7 @@ static void run_descent_guidance(const INS_t *ins)
         }
         DartControl.telemetry.yaw_output_us = yaw_u;
 
-        /* pitch 制导：0=原速率环 / 1=Yaw 同款 PN+中心对齐（沿用不对称限幅 -150/+250 us） */
+        /* pitch 制导：0=原速率环 / 1=Yaw 同款 PN+中心对齐（沿用不对称限幅 -125/+280 us） */
         DartControl.telemetry.pitch_output_us = 0.0f;
         if (DART_MODE != DART_MODE_YAW)
         {
@@ -1487,6 +1507,11 @@ static void run_descent_guidance(const INS_t *ins)
             float rate_cmd_p = DART_PITCH_PN_N * omega_body_pitch +
                                DART_PITCH_PN_K_LOS * los_body_pitch;
             float rate_now_p = -DART_INS_PITCH_RATE_RAD_S(ins) * DART_RAD_TO_DEG;
+
+            /* 大俯冲角下压保护：低于 -42 度时禁止继续压低头，防 -55 度诱发横滚崩溃。 */
+            if ((DART_INS_PITCH_DEG(ins) < DART_PITCH_PN_MAX_DIVE_DEG) &&
+                (rate_cmd_p > 0.0f))
+                rate_cmd_p = 0.0f;
 
             rate_cmd_p = constrain_float(rate_cmd_p,
                                          -DART_PITCH_PN_RATE_MAX,
@@ -1909,6 +1934,8 @@ void control_Init(void)
     yaw_pn_trim_ff = 0.0f;
     descent_unlock_yaw_deg = 0.0f;
     descent_unlock_yaw_valid = 0U;
+    descent_unlock_pitch_deg = 0.0f;
+    descent_unlock_pitch_valid = 0U;
     debug_ref_valid = 0U;
 #if DART_VISION_FILTER_MODE == DART_VISION_FILTER_EKF
     debug_ref_gyro_yaw_deg = 0.0f;
@@ -2226,6 +2253,8 @@ void control_Task(void)
             DartControl.descent_vision_active = 0U;
             descent_unlock_yaw_deg = 0.0f;
             descent_unlock_yaw_valid = 0U;
+            descent_unlock_pitch_deg = 0.0f;
+            descent_unlock_pitch_valid = 0U;
             DartControl.yaw_best_valid = 0U;
     DartControl.yaw_best_streak = 0U;
             DartControl.telemetry.vision.lost_frames = 0U;
@@ -2285,6 +2314,8 @@ void control_Task(void)
             yaw_pn_trim_ff = 0.0f;
             descent_unlock_yaw_deg = 0.0f;
             descent_unlock_yaw_valid = 0U;
+            descent_unlock_pitch_deg = 0.0f;
+            descent_unlock_pitch_valid = 0U;
             DartControl.telemetry.target_yaw_deg = 0.0f;
             DartControl.telemetry.target_pitch_deg = 0.0f;
             set_state(DART_STATE_DESCENT);
